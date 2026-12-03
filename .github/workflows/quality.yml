@@ -1,0 +1,131 @@
+name: Проверки и выпуск OCR
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocr-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: Качество и тесты
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Проверить Git-историю на секреты
+        run: |
+          docker run --rm --network none \
+            --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/repo \
+            --volume "$PWD:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git /repo --log-opts='--diff-merges=first-parent HEAD' --redact=100 --no-banner
+      - name: Проверить код через Semgrep
+        run: |
+          docker run --rm \
+            --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/src \
+            --volume "$PWD:/src:ro" --workdir /src --entrypoint semgrep \
+            semgrep/semgrep:1.168.0@sha256:59fbed6127ea7c5dde3ba6a85142733bb20ea9aaa36120c953904f1539aaf66e \
+            scan --error --strict --metrics off --config p/owasp-top-ten --config p/security-audit
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: 0.13.5
+          python-version: '3.13'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.1'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Установить зависимости
+        run: |
+          uv sync --locked
+          pnpm -C frontend install --frozen-lockfile
+      - name: Проверить зависимости Python через pip-audit
+        run: |
+          requirements="$RUNNER_TEMP/ocr-audit-requirements.txt"
+          uv export --locked --format requirements.txt --no-emit-project --output-file "$requirements" > /dev/null
+          uvx --python 3.13 --from pip-audit==2.10.1 pip-audit --strict --require-hashes --requirement "$requirements"
+      - name: Проверить зависимости кабинета через pnpm audit
+        run: pnpm -C frontend audit --audit-level low
+      - name: Запустить тестовые PostgreSQL и JetStream
+        run: |
+          grep -E '^OCR_TEST_(DATABASE|NATS)_URL=' .env.example >> "$GITHUB_ENV"
+          docker compose --env-file .env.example -p ocr-ci up -d --wait postgres nats
+      - name: Проверить сервер, кабинет и OpenAPI
+        run: uv run --locked python -m scripts.check_quality --tests --frontend
+      - name: Проверить кабинет в Chromium
+        run: |
+          pnpm -C frontend exec playwright install --with-deps chromium
+          pnpm -C frontend run test:browser
+      - name: Удалить тестовый стенд
+        if: always()
+        run: docker compose --env-file .env.example -p ocr-ci down -v
+
+  release:
+    name: Опубликовать Docker-образ
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Собрать образ из main
+        id: image
+        shell: bash
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME}"
+          docker build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image" .
+          printf 'ref=%s\n' "$image" >> "$GITHUB_OUTPUT"
+      - name: Проверить собранный образ через Trivy
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          scan_dir=$(mktemp -d "$RUNNER_TEMP/ocr-scan.XXXXXX")
+          docker save --output "$scan_dir/image.tar" "$IMAGE_REF"
+          docker run --rm --volume "$scan_dir:/scan" --entrypoint /bin/sh \
+            ghcr.io/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c \
+            -ec '
+              trivy image --input /scan/image.tar --scanners vuln --no-progress --format json --output /scan/report.json
+              trivy convert --format table /scan/report.json
+            '
+          jq -er '
+            if (.Results | type) != "array" then error("В отчёте Trivy нет результатов")
+            else
+              [.Results[].Vulnerabilities[]? |
+                select((.Severity == "HIGH" or .Severity == "CRITICAL") and (.FixedVersion // "") != "")]
+              | if length == 0 then "Исправимых HIGH/CRITICAL нет"
+                else error("Исправимые HIGH/CRITICAL: \(length)")
+                end
+            end
+          ' "$scan_dir/report.json"
+      - name: Загрузить образ в GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE_REF"
