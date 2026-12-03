@@ -1,0 +1,47 @@
+default_install_hook_types: [pre-commit, commit-msg]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: check-added-large-files
+      - id: detect-private-key
+      - id: name-tests-test
+        args: [--pytest-test-first]
+        exclude: ^tests/(?:__init__|conftest|support)\.py$
+  - repo: https://github.com/commitizen-tools/commitizen
+    rev: v4.13.8
+    hooks:
+      - id: commitizen
+        stages: [commit-msg]
+  - repo: local
+    hooks:
+      - id: uv-lock
+        name: Проверить uv.lock
+        entry: uv lock --check
+        language: system
+        pass_filenames: false
+        files: ^(pyproject\.toml|uv\.lock)$
+      - id: python-quality
+        name: Проверки серверного кода OCR
+        entry: uv run --locked python -m scripts.check_quality
+        language: system
+        pass_filenames: false
+        files: '^((ocr_web|migrations|tests|scripts)/.*\.py|ocr_primitives\.py|luna_ocr\.py|equipment_fields\.py|pyproject\.toml|uv\.lock)$'
+      - id: frontend-lint
+        name: ESLint и Prettier
+        entry: pnpm -C frontend run lint
+        language: system
+        pass_filenames: false
+        files: ^frontend/
+      - id: openapi-schema-drift
+        name: Проверить типы из OpenAPI
+        entry: pnpm -C frontend run check:api
+        language: system
+        pass_filenames: false
+        files: '^(ocr_web/.*\.py|scripts/export_openapi\.py|frontend/(src/lib/api/schema\.d\.ts|scripts/codegen/.*|package\.json|pnpm-lock\.yaml))$'
