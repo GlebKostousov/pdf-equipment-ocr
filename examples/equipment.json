@@ -1,0 +1,30 @@
+{
+  "schema_version": "ocr.equipment.v1",
+  "document_id": "ad8b4b08c2a94420b4e0d5768756828b",
+  "source_file": "пример.pdf",
+  "source_sha256": "f27846b2e9f067714d7fe11b915ad3c8cc01c859fe1f53ad28762d8cfebe015f",
+  "revision": 3,
+  "pages_checked": 2,
+  "items": [
+    {
+      "id": "p1-1",
+      "name": "Балансировочный клапан",
+      "position": "01",
+      "quantity": "3",
+      "unit": "шт.",
+      "characteristics": {
+        "diameter": "Ду 15"
+      },
+      "source": {
+        "page": 1,
+        "source_y": 32.0,
+        "source_start_y": 26.0,
+        "source_end_y": 37.0,
+        "source_left_x": 9.0,
+        "source_right_x": 91.0
+      },
+      "origin": "luna",
+      "edited": true
+    }
+  ]
+}

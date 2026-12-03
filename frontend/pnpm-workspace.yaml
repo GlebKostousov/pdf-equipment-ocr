@@ -1,0 +1,14 @@
+packages:
+  - scripts/codegen
+allowBuilds:
+  esbuild: true
+  core-js: false
+blockExoticSubdeps: true
+minimumReleaseAge: 10080
+minimumReleaseAgeExclude:
+  # Версия исправляет GHSA-ghv9-86vm-4v8m. Семь дней с публикации пройдут 5 декабря 2026 года.
+  - cross-spawn@7.1.0
+overrides:
+  # Подтверждение происхождения есть у 4.0.1, в 4.0.2 и 4.0.3 его нет.
+  svelte-check>chokidar: 4.0.1
+trustPolicy: no-downgrade

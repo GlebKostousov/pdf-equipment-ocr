@@ -1,0 +1,180 @@
+name: ocr-local
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app: &app
+  image: ${OCR_IMAGE:-ocr-app:0.1.0}
+  pull_policy: never
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  logging: *logging
+
+x-runtime-dependencies: &runtime-dependencies
+  postgres:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
+  provision:
+    condition: service_completed_successfully
+
+x-messaging-dependencies: &messaging-dependencies
+  <<: *runtime-dependencies
+  nats:
+    condition: service_healthy
+
+x-role-healthcheck: &role-healthcheck
+  test: ["CMD", "python", "-c", "from os import environ; from pathlib import Path; from time import time; p = Path(environ['OCR_READY_FILE']); raise SystemExit(not (p.is_file() and time() - p.stat().st_mtime < 15))"]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+
+services:
+  postgres:
+    image: postgres:18.6-alpine3.23@sha256:1a0c23d53c1ad77468c8653fa6eed4f4105cfbef9e6f027bc1dfeb16949a8c29
+    environment:
+      POSTGRES_DB: ocr
+      POSTGRES_USER: ocr
+      POSTGRES_PASSWORD: ${OCR_POSTGRES_PASSWORD:?задайте пароль PostgreSQL}
+    ports:
+      - "127.0.0.1:${OCR_LOCAL_POSTGRES_PORT:-15462}:5432"
+    networks: [database, test_access]
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ocr", "-d", "ocr"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    mem_limit: 512m
+    restart: unless-stopped
+    logging: *logging
+
+  nats:
+    image: nats:2.11-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00
+    command: ["--config", "/etc/nats/ocr.conf"]
+    ports:
+      - "127.0.0.1:${OCR_LOCAL_NATS_PORT:-14262}:4222"
+      - "127.0.0.1:${OCR_LOCAL_NATS_MONITOR_PORT:-18262}:8222"
+    networks: [messaging, test_access]
+    volumes:
+      - nats_data:/data
+      - type: bind
+        source: ${OCR_NATS_CONFIG_FILE:-./infra/nats.local.conf}
+        target: /etc/nats/ocr.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    mem_limit: 256m
+    restart: unless-stopped
+    logging: *logging
+
+  migrate:
+    <<: *app
+    build:
+      context: .
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      OCR_DATABASE_URL: ${OCR_MIGRATE_DATABASE_URL:?задайте строку подключения миграций}
+    networks: [database]
+    mem_limit: 256m
+
+  provision:
+    image: postgres:18.6-alpine3.23@sha256:1a0c23d53c1ad77468c8653fa6eed4f4105cfbef9e6f027bc1dfeb16949a8c29
+    entrypoint: ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-f", "/roles.sql"]
+    environment:
+      PGHOST: postgres
+      PGUSER: ocr
+      PGPASSWORD: ${OCR_POSTGRES_PASSWORD:?задайте пароль PostgreSQL}
+      PGDATABASE: ocr
+      OCR_API_DB_PASSWORD: ${OCR_API_DB_PASSWORD:?задайте локальный пароль API}
+      OCR_RELAY_DB_PASSWORD: ${OCR_RELAY_DB_PASSWORD:?задайте локальный пароль relay}
+      OCR_WORKER_DB_PASSWORD: ${OCR_WORKER_DB_PASSWORD:?задайте локальный пароль worker}
+    volumes:
+      - ./infra/postgres-runtime-roles.sql:/roles.sql:ro
+    networks: [database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  api:
+    <<: *app
+    command: ["uvicorn", "ocr_web.service:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on: *runtime-dependencies
+    environment:
+      OCR_DATABASE_URL: ${OCR_API_DATABASE_URL:?задайте строку подключения API}
+      OCR_DATA_DIR: /var/lib/ocr/jobs
+    volumes:
+      - jobs_data:/var/lib/ocr
+    networks: [database, web]
+    ports:
+      - "127.0.0.1:${OCR_LOCAL_API_PORT:-18062}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    mem_limit: 512m
+
+  relay:
+    <<: *app
+    command: ["python", "-m", "ocr_web.runtime", "relay"]
+    depends_on: *messaging-dependencies
+    environment:
+      OCR_DATABASE_URL: ${OCR_RELAY_DATABASE_URL:?задайте строку подключения relay}
+      OCR_NATS_URL: ${OCR_RELAY_NATS_URL:?задайте адрес NATS для relay}
+      OCR_READY_FILE: /tmp/ocr-relay.ready
+    networks: [database, messaging]
+    healthcheck: *role-healthcheck
+    mem_limit: 256m
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "ocr_web.runtime", "worker"]
+    depends_on:
+      <<: *messaging-dependencies
+      relay:
+        condition: service_healthy
+    environment:
+      OCR_DATABASE_URL: ${OCR_WORKER_DATABASE_URL:?задайте строку подключения worker}
+      OCR_NATS_URL: ${OCR_WORKER_NATS_URL:?задайте адрес NATS для worker}
+      OCR_DATA_DIR: /var/lib/ocr/jobs
+      OCR_READY_FILE: /tmp/ocr-worker.ready
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - jobs_data:/var/lib/ocr
+    networks: [database, messaging, worker_online_egress]
+    healthcheck: *role-healthcheck
+    mem_limit: 1g
+    stop_grace_period: 160s
+
+networks:
+  database:
+    internal: true
+  messaging:
+    internal: true
+  web: {}
+  test_access: {}
+  worker_online_egress: {}
+
+volumes:
+  postgres_data:
+  nats_data:
+  jobs_data:

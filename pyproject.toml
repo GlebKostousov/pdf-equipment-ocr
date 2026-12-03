@@ -1,0 +1,71 @@
+[project]
+name = "itp-ocr"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "alembic>=1.18.4,<2",
+    "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
+    "faststream[nats]>=0.7.1,<1",
+    "httpx>=0.28,<1",
+    "pillow>=13.0.0,<14",
+    "pypdfium2>=5,<6",
+    "python-multipart>=0.0.22,<1",
+    "pydantic-settings>=2.14,<3",
+    "sqlalchemy[asyncio]>=2.0.50,<2.1",
+    "structlog>=25,<27",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = ["import-linter>=2.5,<3", "mypy>=1.15,<3", "pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.15,<1"]
+
+[tool.uv]
+package = false
+exclude-newer = "7 days"
+
+[tool.ruff.lint]
+extend-select = ["C901", "D", "PLR0911", "PLR0912", "TID252"]
+ignore = ["D202", "D203", "D205", "D212", "D400", "D401", "D415"]
+
+[tool.ruff.lint.per-file-ignores]
+# FastAPI использует \f, чтобы скрыть внутренние секции докстринга из OpenAPI.
+"ocr_web/_routes.py" = ["D301"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 3
+
+[tool.ruff.lint.pylint]
+max-returns = 4
+max-branches = 6
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "parents"
+
+[tool.mypy]
+strict = true
+follow_imports = "silent"
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["asyncpg", "pypdfium2.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.importlinter]
+root_package = "ocr_web"
+
+[[tool.importlinter.contracts]]
+name = "Правила и приём PDF не зависят от HTTP, очереди и PostgreSQL"
+type = "forbidden"
+source_modules = ["ocr_web.contracts", "ocr_web.intake", "ocr_web.review"]
+forbidden_modules = ["ocr_web.service", "ocr_web._routes", "ocr_web.runtime", "ocr_web.postgres"]
+
+[[tool.importlinter.contracts]]
+name = "Очередь и хранилище не зависят от HTTP"
+type = "forbidden"
+source_modules = ["ocr_web.runtime", "ocr_web.postgres"]
+forbidden_modules = ["ocr_web.service"]
